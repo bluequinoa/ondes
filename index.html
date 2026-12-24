@@ -1,0 +1,398 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Ondes - prototype</title>
+<meta name="description" content="Prototype de puzzle-roguelite zen et minimaliste jouable dans le navigateur. On relie des nœuds d'une grille géométrique pour faire passer une onde par les points marqués, sans croiser son tracé. Les nœuds losange, flèche et hexagone ajoutent des règles. Les pierres débloquent des règles et un bonus de passage. Jouable à la souris ou au doigt.">
+<style>
+:root{--bg:#f4f2ec;--ink:#2d2d2d;--muted:#8f8c82;--wave:#3f7f7a;--accent:#d98f5c;--panel:#fffdf8;--line:#e0ddd3;--hex:#2f6f9f}
+*{box-sizing:border-box}
+body{margin:0;font-family:system-ui,-apple-system,sans-serif;background:var(--bg);color:var(--ink);display:flex;flex-direction:column;align-items:center;min-height:100vh;-webkit-user-select:none;user-select:none}
+header{width:100%;max-width:480px;padding:18px 16px 0;display:flex;justify-content:space-between;align-items:baseline;gap:8px}
+h1{font-weight:300;letter-spacing:.3em;font-size:20px;margin:0}
+#info{font-size:13px;color:var(--muted);text-align:right}
+canvas{width:min(92vw,480px);height:auto;aspect-ratio:1/1;touch-action:none;cursor:pointer;margin-top:8px}
+#msg{min-height:48px;max-width:480px;text-align:center;font-size:15px;line-height:1.4;padding:4px 16px}
+#legend{min-height:18px;max-width:480px;text-align:center;font-size:12px;color:var(--muted);padding:0 16px}
+.row{display:flex;gap:8px;flex-wrap:wrap;justify-content:center;margin:6px 8px}
+button{font:inherit;font-size:14px;padding:8px 14px;border:1px solid #cfccc2;background:var(--panel);border-radius:999px;cursor:pointer;color:var(--ink)}
+button:disabled{opacity:.4;cursor:default}
+button.primary{background:var(--wave);color:#fff;border-color:var(--wave)}
+button.armed{background:var(--accent);color:#fff;border-color:var(--accent)}
+#shop{width:100%;max-width:480px;margin-top:18px;padding:12px 16px;border-top:1px solid var(--line)}
+#shop h2{font-size:14px;font-weight:500;letter-spacing:.05em;margin:4px 0 6px;color:var(--muted)}
+.item{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:8px 0;font-size:14px}
+.item small{display:block;color:var(--muted);margin-top:2px}
+</style>
+</head>
+<body>
+<header><h1>ONDES</h1><div id="info"></div></header>
+<canvas id="c" width="480" height="480"></canvas>
+<div id="msg"></div>
+<div id="legend"></div>
+<div class="row">
+  <button id="undo">Annuler</button>
+  <button id="jump">Saut</button>
+  <button id="reset">Recommencer le niveau</button>
+  <button id="abandon">Abandonner la run</button>
+  <button id="next" class="primary" style="display:none"></button>
+</div>
+<div id="shop"><h2>DÉBLOCAGES PERMANENTS</h2><div id="items"></div><h2 style="margin-top:14px">BONUS DE RUN</h2><div id="bonus"></div></div>
+
+<script>
+const $ = id => document.getElementById(id);
+const cv = $('c'), ctx = cv.getContext('2d');
+
+const UNLOCKS = [
+  {id:'diag', name:'Liens diagonaux', cost:6,  desc:'Tu peux relier deux nœuds en diagonale.'},
+  {id:'big',  name:'Grille 5 × 5',    cost:10, desc:'Les niveaux suivants utilisent une grille plus grande.'}
+];
+const TOTAL_LEVELS = 10;
+// Difficulté croissante : chaque tableau a une valeur par niveau (index 0 = niveau 1)
+const WALLS_BY_LEVEL  = [0, 0, 1, 2, 2, 3, 3, 4, 4, 5];   // cases interdites
+const REQ_BY_LEVEL    = [2, 2, 3, 3, 3, 4, 4, 4, 5, 5];   // losanges (passages obligatoires)
+const ARROWS_BY_LEVEL = [0, 0, 1, 1, 1, 2, 2, 2, 3, 3];   // flèches (sens unique)
+const HEX_BY_LEVEL    = [0, 0, 0, 0, 1, 1, 1, 1, 2, 2];   // hexagones (passage droit)
+const BONUS_COST = 2;
+
+const DIRS4 = [[-1,0],[1,0],[0,-1],[0,1]];
+const DIRS8 = DIRS4.concat([[-1,-1],[-1,1],[1,-1],[1,1]]);
+
+let save = {stones:0, unlocked:{}};
+try { const s = JSON.parse(localStorage.getItem('ondes')); if (s) save = s; } catch(e) {}
+function persist(){ try { localStorage.setItem('ondes', JSON.stringify(save)); } catch(e) {} }
+
+let G = {N:4, level:1, src:0, exit:0, blocked:new Set(), req:new Set(), arrows:new Map(), hexes:new Set(), path:[], state:'play', charges:0, jumpArmed:false, lastBonus:null};
+let nextAction = null;
+let down = false;
+
+function shuffle(a){ for (let i=a.length-1;i>0;i--){ const j=Math.floor(Math.random()*(i+1)); [a[i],a[j]]=[a[j],a[i]]; } return a; }
+function rc(i){ return [Math.floor(i/G.N), i % G.N]; }
+
+// Voisins d'une case ; allowBlocked = true inclut les cases interdites
+function neighbors(i, allowBlocked){
+  const N = G.N, [r, c] = rc(i), out = [];
+  for (const [dr,dc] of (save.unlocked.diag ? DIRS8 : DIRS4)) {
+    const rr = r+dr, cc = c+dc;
+    if (rr>=0 && rr<N && cc>=0 && cc<N) {
+      const j = rr*N+cc;
+      if (allowBlocked || !G.blocked.has(j)) out.push(j);
+    }
+  }
+  return out;
+}
+
+// Cases où l'onde peut aller depuis i, selon le chemin déjà tracé
+function legalMoves(i, path, allowBlocked){
+  let cand;
+  if (G.hexes.has(i) && path.length >= 2) {
+    // Hexagone : l'onde doit continuer tout droit
+    const [r, c] = rc(i), [pr, pc] = rc(path[path.length-2]);
+    const rr = 2*r - pr, cc = 2*c - pc, N = G.N;
+    cand = (rr>=0 && rr<N && cc>=0 && cc<N) ? [rr*N+cc] : [];
+    cand = cand.filter(j => !G.blocked.has(j) || allowBlocked);
+  } else {
+    cand = neighbors(i, allowBlocked);
+  }
+  // Flèche : entrée seulement depuis la case qu'elle indique
+  return cand.filter(j => !path.includes(j) && (!G.arrows.has(j) || G.arrows.get(j) === i));
+}
+
+function straight(a, b, c){
+  const A = rc(a), B = rc(b), C = rc(c);
+  return (B[0]-A[0] === C[0]-B[0]) && (B[1]-A[1] === C[1]-B[1]);
+}
+
+function findPath(minLen){
+  const E = G.exit, vis = new Set([G.src]), p = [G.src];
+  let steps = 0;
+  function dfs(cur){
+    if (++steps > 50000) return false;
+    if (cur === E) return p.length >= minLen;
+    for (const j of shuffle(neighbors(cur, false))) {
+      if (vis.has(j)) continue;
+      vis.add(j); p.push(j);
+      if (dfs(j)) return true;
+      p.pop(); vis.delete(j);
+    }
+    return false;
+  }
+  return dfs(G.src) ? p.slice() : null;
+}
+
+function newLevel(){
+  const N = save.unlocked.big ? 5 : 4;
+  G.N = N;
+  G.src = Math.floor(Math.random()*N) * N;
+  G.exit = Math.floor(Math.random()*N) * N + (N-1);
+  G.jumpArmed = false;
+
+  const wallCount = Math.round(WALLS_BY_LEVEL[G.level-1] * N*N / 16);
+  let path = null;
+  for (let a = 0; a < 200 && !path; a++) {
+    G.blocked = new Set();
+    if (a < 150) {
+      const cells = shuffle([...Array(N*N).keys()].filter(i => i !== G.src && i !== G.exit));
+      for (let k=0; k<wallCount; k++) G.blocked.add(cells[k]);
+    }
+    path = findPath(Math.floor(N*N*(0.4 + 0.03*G.level)));
+  }
+  if (!path) { G.blocked = new Set(); path = findPath(0) || [G.src, G.exit]; }
+
+  // Toutes les contraintes sont prises sur la solution : le niveau reste faisable
+  const idx = path.map((_, i) => i).slice(1, -1);
+  const k = REQ_BY_LEVEL[G.level-1];
+  G.req = new Set(shuffle(idx.slice()).slice(0, Math.min(k, idx.length)).map(i => path[i]));
+
+  G.arrows = new Map();
+  G.hexes = new Set();
+  let nA = ARROWS_BY_LEVEL[G.level-1], nH = HEX_BY_LEVEL[G.level-1];
+  for (const i of shuffle(idx.slice())) {
+    const cell = path[i];
+    if (G.req.has(cell)) continue;
+    if (nH > 0 && straight(path[i-1], cell, path[i+1])) { G.hexes.add(cell); nH--; continue; }
+    if (nA > 0) { G.arrows.set(cell, path[i-1]); nA--; }
+  }
+
+  G.path = [G.src];
+  G.state = 'play';
+  nextBtn(false);
+  setMsg('Niveau ' + G.level + ' : relie la source à la sortie en passant par les losanges.');
+  updateLegend();
+  render(); updateInfo(); updateControls(); buildShop();
+}
+
+function updateLegend(){
+  const parts = [];
+  if (G.req.size) parts.push('Losange : passage obligatoire');
+  if (G.arrows.size) parts.push('Flèche : entrée seulement depuis la case située derrière elle');
+  if (G.hexes.size) parts.push('Hexagone : à traverser en ligne droite');
+  $('legend').textContent = parts.join(' · ');
+}
+
+function nodeAt(ev){
+  const rect = cv.getBoundingClientRect();
+  const x = (ev.clientX - rect.left) / rect.width * G.N;
+  const y = (ev.clientY - rect.top) / rect.height * G.N;
+  const c = Math.floor(x), r = Math.floor(y);
+  if (c<0 || r<0 || c>=G.N || r>=G.N) return -1;
+  if (Math.hypot(x-(c+.5), y-(r+.5)) > 0.42) return -1;
+  return r*G.N + c;
+}
+
+function move(j){
+  if (G.state !== 'play') return;
+  const path = G.path, head = path[path.length-1];
+  if (j === head) return;
+  if (path.length > 1 && j === path[path.length-2]) { path.pop(); render(); return; } // retour arrière
+  if (path.includes(j)) return;
+
+  if (!legalMoves(head, path, G.jumpArmed).includes(j)) return;
+  if (G.blocked.has(j)) { G.charges--; G.jumpArmed = false; }
+
+  path.push(j);
+  if (j === G.exit) {
+    const missing = [...G.req].filter(x => !path.includes(x));
+    if (missing.length === 0) return levelWon();
+    return runLost('La sortie a été atteinte sans passer par tous les losanges.');
+  }
+  if (legalMoves(j, path, false).length === 0) return runLost('Plus aucune issue : le niveau est impossible.');
+  render(); updateControls();
+}
+
+function levelWon(){
+  G.state = 'won';
+  save.stones += G.level;
+  persist();
+  if (G.level >= TOTAL_LEVELS) {
+    setMsg('Run complète ! Les ' + TOTAL_LEVELS + ' niveaux sont franchis.');
+    nextBtn(true, 'Nouvelle run', newRun);
+  } else {
+    setMsg('Niveau ' + G.level + ' réussi, +' + G.level + ' pierre' + (G.level>1?'s':'') + '.');
+    nextBtn(true, 'Niveau suivant', () => { G.level++; newLevel(); });
+  }
+  render(); updateInfo(); updateControls(); buildShop();
+}
+
+function runLost(reason){
+  G.state = 'lost';
+  G.jumpArmed = false;
+  setMsg(reason + ' Tu dois recommencer une run. Tes pierres sont conservées.');
+  nextBtn(true, 'Nouvelle run', newRun);
+  render(); updateControls(); buildShop();
+}
+
+function newRun(){ G.level = 1; G.charges = 0; G.lastBonus = null; newLevel(); }
+
+function setMsg(t){ $('msg').textContent = t; }
+function nextBtn(show, label, fn){
+  const b = $('next');
+  b.style.display = show ? '' : 'none';
+  if (label) b.textContent = label;
+  nextAction = fn || null;
+}
+function updateInfo(){
+  $('info').textContent = 'Pierres : ' + save.stones + ' · Niveau ' + G.level + '/' + TOTAL_LEVELS + (G.charges ? ' · Saut : ' + G.charges : '');
+}
+function updateControls(){
+  const play = G.state === 'play';
+  $('undo').disabled = !play || G.path.length < 2;
+  $('reset').disabled = !(play || G.state === 'lost');
+  $('abandon').disabled = G.state === 'lost';
+  $('jump').disabled = !play || G.charges < 1;
+  $('jump').textContent = G.jumpArmed ? 'Saut armé' : 'Saut (' + G.charges + ')';
+  $('jump').className = G.jumpArmed ? 'armed' : '';
+}
+
+function bonusAvailable(){
+  if (G.state !== 'won') return false;
+  return G.lastBonus === null || G.level - G.lastBonus >= 2;
+}
+
+function buildShop(){
+  const box = $('items');
+  box.innerHTML = '';
+  for (const u of UNLOCKS) {
+    const done = !!save.unlocked[u.id];
+    const row = document.createElement('div');
+    row.className = 'item';
+    const label = document.createElement('div');
+    label.textContent = u.name;
+    const s = document.createElement('small'); s.textContent = u.desc; label.appendChild(s);
+    const b = document.createElement('button');
+    b.textContent = done ? 'Débloqué' : u.cost + ' pierres';
+    b.disabled = done || save.stones < u.cost || G.state === 'play';
+    b.onclick = () => {
+      if (save.stones < u.cost) return;
+      save.stones -= u.cost;
+      save.unlocked[u.id] = true;
+      persist(); updateInfo(); buildShop();
+      setMsg(u.name + ' débloqué. Effet dès le prochain niveau.');
+    };
+    row.appendChild(label); row.appendChild(b);
+    box.appendChild(row);
+  }
+
+  const bonus = $('bonus');
+  bonus.innerHTML = '';
+  const row = document.createElement('div');
+  row.className = 'item';
+  const label = document.createElement('div');
+  label.textContent = 'Saut';
+  const s = document.createElement('small');
+  s.textContent = 'Traverse une seule case interdite. Achetable une fois tous les deux niveaux, pendant la run.';
+  label.appendChild(s);
+  const b = document.createElement('button');
+  b.textContent = BONUS_COST + ' pierres';
+  b.disabled = !bonusAvailable() || save.stones < BONUS_COST;
+  b.onclick = () => {
+    if (!bonusAvailable() || save.stones < BONUS_COST) return;
+    save.stones -= BONUS_COST;
+    G.charges += 1;
+    G.lastBonus = G.level;
+    persist(); updateInfo(); updateControls(); buildShop();
+    setMsg('Saut acheté. Touche « Saut » puis une case interdite pour la traverser.');
+  };
+  row.appendChild(label); row.appendChild(b);
+  bonus.appendChild(row);
+}
+
+function render(){
+  const W = cv.width, N = G.N, cell = W / N;
+  const P = i => ({x:((i % N)+.5)*cell, y:(Math.floor(i/N)+.5)*cell});
+  ctx.clearRect(0, 0, W, W);
+
+  for (const b of G.blocked) {
+    const p = P(b);
+    ctx.fillStyle = '#d6d2c6';
+    ctx.fillRect(p.x-cell*.28, p.y-cell*.28, cell*.56, cell*.56);
+  }
+
+  if (G.path.length > 1) {
+    ctx.beginPath();
+    G.path.forEach((i, k) => { const p = P(i); k ? ctx.lineTo(p.x, p.y) : ctx.moveTo(p.x, p.y); });
+    ctx.strokeStyle = G.state === 'lost' ? '#b5655a' : '#3f7f7a';
+    ctx.lineWidth = cell * .12;
+    ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+    ctx.stroke();
+  }
+
+  for (let i = 0; i < N*N; i++) {
+    if (G.blocked.has(i)) continue;
+    const p = P(i);
+    ctx.beginPath(); ctx.arc(p.x, p.y, cell*.06, 0, Math.PI*2);
+    ctx.fillStyle = '#b8b4a8'; ctx.fill();
+  }
+
+  // Hexagones : passage droit
+  for (const h of G.hexes) {
+    const p = P(h), R = cell*.2;
+    ctx.beginPath();
+    for (let k = 0; k < 6; k++) {
+      const a = k * Math.PI / 3;
+      const x = p.x + R*Math.cos(a), y = p.y + R*Math.sin(a);
+      k ? ctx.lineTo(x, y) : ctx.moveTo(x, y);
+    }
+    ctx.closePath();
+    ctx.fillStyle = '#fffdf8'; ctx.fill();
+    ctx.strokeStyle = '#2f6f9f'; ctx.lineWidth = 2.5; ctx.stroke();
+  }
+
+  // Losanges : passages obligatoires
+  for (const r of G.req) {
+    const p = P(r), R = cell*.22, hit = G.path.includes(r);
+    ctx.beginPath();
+    ctx.moveTo(p.x, p.y-R); ctx.lineTo(p.x+R, p.y); ctx.lineTo(p.x, p.y+R); ctx.lineTo(p.x-R, p.y); ctx.closePath();
+    ctx.lineWidth = 3;
+    ctx.strokeStyle = hit ? '#3f7f7a' : '#d98f5c';
+    ctx.stroke();
+  }
+
+  // Flèches : sens unique, pointent dans le sens de passage
+  for (const [f, from] of G.arrows) {
+    const p = P(f), [r1, c1] = rc(from), [r2, c2] = rc(f);
+    let dx = c2 - c1, dy = r2 - r1;
+    const L = Math.hypot(dx, dy); dx /= L; dy /= L;
+    const R = cell*.22, px = -dy, py = dx;
+    ctx.beginPath();
+    ctx.moveTo(p.x + dx*R, p.y + dy*R);
+    ctx.lineTo(p.x - dx*R*.6 + px*R*.6, p.y - dy*R*.6 + py*R*.6);
+    ctx.lineTo(p.x - dx*R*.6 - px*R*.6, p.y - dy*R*.6 - py*R*.6);
+    ctx.closePath();
+    ctx.fillStyle = '#3f7f7a'; ctx.fill();
+  }
+
+  const s = P(G.src);
+  ctx.beginPath(); ctx.arc(s.x, s.y, cell*.14, 0, Math.PI*2);
+  ctx.fillStyle = '#2d2d2d'; ctx.fill();
+
+  const e = P(G.exit);
+  ctx.beginPath(); ctx.arc(e.x, e.y, cell*.14, 0, Math.PI*2);
+  ctx.strokeStyle = '#2d2d2d'; ctx.lineWidth = 3; ctx.stroke();
+  ctx.beginPath(); ctx.arc(e.x, e.y, cell*.05, 0, Math.PI*2);
+  ctx.fillStyle = '#2d2d2d'; ctx.fill();
+
+  const h = P(G.path[G.path.length-1]);
+  ctx.beginPath(); ctx.arc(h.x, h.y, cell*.09, 0, Math.PI*2);
+  ctx.fillStyle = '#fffdf8'; ctx.fill();
+  ctx.strokeStyle = '#3f7f7a'; ctx.lineWidth = 3; ctx.stroke();
+
+  updateInfo();
+}
+
+cv.addEventListener('pointerdown', e => { down = true; cv.setPointerCapture(e.pointerId); const j = nodeAt(e); if (j >= 0) move(j); });
+cv.addEventListener('pointermove', e => { if (!down) return; const j = nodeAt(e); if (j >= 0) move(j); });
+cv.addEventListener('pointerup', () => down = false);
+cv.addEventListener('pointercancel', () => down = false);
+
+$('undo').onclick = () => { if (G.state==='play' && G.path.length>1) { G.path.pop(); render(); updateControls(); } };
+$('jump').onclick = () => { if (G.state==='play' && G.charges>0) { G.jumpArmed = !G.jumpArmed; setMsg(G.jumpArmed ? 'Saut armé : touche une case interdite voisine.' : 'Saut désarmé.'); updateControls(); } };
+$('reset').onclick = () => { if (G.state==='play' || G.state==='lost') { G.path=[G.src]; G.state='play'; G.jumpArmed=false; nextBtn(false); setMsg('Niveau recommencé.'); render(); updateControls(); buildShop(); } };
+$('abandon').onclick = () => runLost('Run abandonnée.');
+$('next').onclick = () => { if (nextAction) nextAction(); };
+
+newRun();
+</script>
+</body>
+</html>
